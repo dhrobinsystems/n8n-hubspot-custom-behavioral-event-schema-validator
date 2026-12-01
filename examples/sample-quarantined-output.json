@@ -1,0 +1,38 @@
+{
+  "ok": false,
+  "traceId": "evt_1796135415200_m4n9q2",
+  "quarantinedAt": "2026-12-01T14:30:15.250Z",
+  "outcome": "QUARANTINED_SCHEMA_VIOLATION",
+  "liveForwardExecuted": false,
+  "eventName": "zzz_TEST_feature_activated",
+  "schemaSource": "SANDBOX_OR_DRY_RUN_REGISTRY",
+  "violationCount": 2,
+  "violations": [
+    {
+      "code": "UNKNOWN_EVENT_PROPERTY",
+      "field": "unexpected_flag",
+      "message": "Property 'unexpected_flag' is not registered on event definition 'zzz_TEST_feature_activated'."
+    },
+    {
+      "code": "PROPERTY_TYPE_MISMATCH",
+      "field": "seat_count",
+      "message": "Property 'seat_count' expected type 'number' but received 'string' (value=\"fifteen\")."
+    }
+  ],
+  "warnings": [],
+  "timestampCheck": {
+    "status": "WITHIN_TOLERANCE",
+    "driftSeconds": 0,
+    "parsedIso": "2026-12-01T14:30:00.000Z"
+  },
+  "identifierSummary": {
+    "hasEmail": true,
+    "hasUtk": false,
+    "hasObjectId": false
+  },
+  "propertyKeysReceived": [
+    "feature_key",
+    "seat_count",
+    "unexpected_flag"
+  ]
+}

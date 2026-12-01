@@ -1,0 +1,592 @@
+{
+  "name": "n8n-hubspot-custom-behavioral-event-schema-validator",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hubspot-custom-event-validate",
+        "responseMode": "lastNode",
+        "options": {
+          "rawBody": false
+        }
+      },
+      "id": "webhook-ingress-trigger",
+      "name": "Webhook Event Ingress",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        220,
+        360
+      ],
+      "webhookId": "hubspot-custom-event-validate-webhook"
+    },
+    {
+      "parameters": {
+        "content": "## 1. Ingress & Safety Gate\nReceives incoming custom behavioral event payloads via webhook. Normalizes envelope fields and enforces `SANDBOX_MODE`, `DRY_RUN`, and `ALLOW_LIVE_FORWARD` before any live HubSpot ingestion or external alerts occur.",
+        "height": 220,
+        "width": 340,
+        "color": 4
+      },
+      "id": "sticky-ingress-safety",
+      "name": "Sticky: Ingress & Safety Gate",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        180,
+        90
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize incoming payload envelope and read runtime configuration with safe defaults\nconst rawInput = $input.first().json || {};\nconst payload = rawInput.body && typeof rawInput.body === 'object' ? rawInput.body : rawInput;\n\nconst env = typeof process !== 'undefined' && process.env ? process.env : {};\n\nconst config = {\n  sandboxMode: String(payload.sandbox_mode ?? env.SANDBOX_MODE ?? 'true').toLowerCase() === 'true',\n  dryRun: String(payload.dry_run ?? env.DRY_RUN ?? 'true').toLowerCase() === 'true',\n  allowLiveForward: String(payload.allow_live_forward ?? env.ALLOW_LIVE_FORWARD ?? 'false').toLowerCase() === 'true',\n  hubspotEventsApiBaseUrl: String(env.HUBSPOT_EVENTS_API_BASE_URL || 'https://api.hubapi.com').replace(/\\/+$/, ''),\n  hubspotIngestEndpoint: String(env.HUBSPOT_INGEST_ENDPOINT || 'https://api.hubapi.com/events/v3/send'),\n  maxFutureDriftSeconds: Number(payload.max_future_drift_seconds ?? env.MAX_FUTURE_DRIFT_SECONDS ?? 300),\n  maxPastDriftSeconds: Number(payload.max_past_drift_seconds ?? env.MAX_PAST_DRIFT_SECONDS ?? 31536000),\n  failOnUnknownProperty: String(payload.fail_on_unknown_property ?? env.FAIL_ON_UNKNOWN_PROPERTY ?? 'true').toLowerCase() === 'true',\n  maxRetries: Number(env.MAX_RETRIES ?? 3),\n  retryBaseDelayMs: Number(env.RETRY_BASE_DELAY_MS ?? 1000),\n  alertWebhookUrl: String(env.ALERT_WEBHOOK_URL || ''),\n  schemaCacheTtlSeconds: Number(env.SCHEMA_CACHE_TTL_SECONDS ?? 300)\n};\n\nconst eventName = typeof payload.eventName === 'string' && payload.eventName.trim().length > 0\n  ? payload.eventName.trim()\n  : (typeof payload.event_name === 'string' && payload.event_name.trim().length > 0 ? payload.event_name.trim() : '');\n\nconst rawOccurredAt = payload.occurredAt ?? payload.occurred_at ?? payload.timestamp ?? null;\nconst properties = payload.properties && typeof payload.properties === 'object' && !Array.isArray(payload.properties)\n  ? payload.properties\n  : {};\n\nconst identifier = {\n  email: typeof payload.email === 'string' ? payload.email.trim() : null,\n  utk: typeof payload.utk === 'string' ? payload.utk.trim() : null,\n  objectId: payload.objectId ?? payload.object_id ?? null\n};\n\nconst traceId = typeof payload.traceId === 'string' && payload.traceId.trim().length > 0\n  ? payload.traceId.trim()\n  : `evt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;\n\nreturn [\n  {\n    json: {\n      traceId,\n      receivedAt: new Date().toISOString(),\n      config,\n      normalizedEvent: {\n        eventName,\n        rawOccurredAt,\n        identifier,\n        properties,\n        rawKeysCount: Object.keys(properties).length\n      },\n      structuralErrors: !eventName ? ['MISSING_EVENT_NAME: Event name is required and must be a non-empty string.'] : []\n    }\n  }\n];"
+      },
+      "id": "normalize-config-code",
+      "name": "Normalize Payload & Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-missing-event-name",
+              "leftValue": "={{ $json.structuralErrors.length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-structural-valid",
+      "name": "Check Structural Envelope",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        740,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build a canonical deterministic schema registry in sandbox/dry-run mode or when live fetch is bypassed\nconst item = $input.first().json;\nconst cfg = item.config;\nconst eventName = item.normalizedEvent.eventName;\n\nconst builtInTestSchemas = {\n  zzz_TEST_feature_activated: {\n    name: 'zzz_TEST_feature_activated',\n    label: 'Test Feature Activated',\n    requiredProperties: ['feature_key', 'seat_count'],\n    properties: {\n      feature_key: { type: 'string', required: true },\n      seat_count: { type: 'number', required: true },\n      is_trial: { type: 'boolean', required: false },\n      activated_at: { type: 'datetime', required: false }\n    }\n  },\n  subscription_plan_changed: {\n    name: 'subscription_plan_changed',\n    label: 'Subscription Plan Changed',\n    requiredProperties: ['previous_plan', 'new_plan', 'mrr_delta'],\n    properties: {\n      previous_plan: { type: 'string', required: true },\n      new_plan: { type: 'string', required: true },\n      mrr_delta: { type: 'number', required: true },\n      effective_immediately: { type: 'boolean', required: false }\n    }\n  }\n};\n\nconst schemaDefinition = builtInTestSchemas[eventName] || null;\n\nreturn [\n  {\n    json: {\n      ...item,\n      schemaSource: 'SANDBOX_OR_DRY_RUN_REGISTRY',\n      schemaFound: Boolean(schemaDefinition),\n      schemaDefinition,\n      schemaFetchError: null\n    }\n  }\n];"
+      },
+      "id": "sandbox-schema-registry",
+      "name": "Load Sandbox Schema Registry",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1020,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.config.hubspotEventsApiBaseUrl }}/events/v3/event-definitions/{{ encodeURIComponent($json.normalizedEvent.eventName) }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubSpotAppToken",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 10000
+        }
+      },
+      "id": "fetch-hubspot-event-definition",
+      "name": "Fetch HubSpot Event Definition",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1020,
+        480
+      ],
+      "credentials": {
+        "hubSpotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "## 2. Schema Retrieval & Type Validation\nFetches the registered custom event definition from HubSpot (or uses the deterministic sandbox schema registry during safe mode) and validates event name existence, property types, required fields, and timestamp drift.",
+        "height": 240,
+        "width": 560,
+        "color": 5
+      },
+      "id": "sticky-schema-validation",
+      "name": "Sticky: Schema & Drift Validation",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        980,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse HubSpot HTTP response with retry metadata for 429 / 5xx errors\nconst prev = $('Normalize Payload & Config').first().json;\nconst httpResp = $input.first().json || {};\nconst statusCode = Number(httpResp.statusCode ?? httpResp.status ?? 0);\nconst body = httpResp.body && typeof httpResp.body === 'object' ? httpResp.body : {};\n\nconst retryable = statusCode === 429 || (statusCode >= 500 && statusCode <= 599);\nconst retryAfterHeader = httpResp.headers && httpResp.headers['retry-after']\n  ? Number(httpResp.headers['retry-after'])\n  : null;\n\nif (statusCode >= 200 && statusCode < 300 && body && body.name) {\n  const propMap = {};\n  const requiredProperties = [];\n  const rawProps = Array.isArray(body.properties) ? body.properties : [];\n\n  for (const prop of rawProps) {\n    if (!prop || !prop.name) continue;\n    const rawType = String(prop.type || prop.fieldType || 'string').toLowerCase();\n    let normalizedType = 'string';\n    if (rawType.includes('bool')) normalizedType = 'boolean';\n    else if (rawType.includes('number') || rawType.includes('integer') || rawType.includes('float') || rawType.includes('double')) normalizedType = 'number';\n    else if (rawType.includes('date') || rawType.includes('time') || rawType.includes('epoch')) normalizedType = 'datetime';\n    else if (rawType.includes('enum') || rawType.includes('string')) normalizedType = 'string';\n\n    const isRequired = Boolean(prop.required || prop.isRequired);\n    if (isRequired) requiredProperties.push(prop.name);\n    propMap[prop.name] = {\n      type: normalizedType,\n      rawType: prop.type || 'string',\n      required: isRequired\n    };\n  }\n\n  return [\n    {\n      json: {\n        ...prev,\n        schemaSource: 'HUBSPOT_EVENTS_V3_API',\n        schemaFound: true,\n        schemaDefinition: {\n          name: body.name,\n          label: body.label || body.name,\n          requiredProperties,\n          properties: propMap\n        },\n        httpStatusCode: statusCode,\n        retryable: false,\n        retryAfterSeconds: retryAfterHeader,\n        schemaFetchError: null\n      }\n    }\n  ];\n}\n\nreturn [\n  {\n    json: {\n      ...prev,\n      schemaSource: 'HUBSPOT_EVENTS_V3_API',\n      schemaFound: false,\n      schemaDefinition: null,\n      httpStatusCode: statusCode,\n      retryable,\n      retryAfterSeconds: retryAfterHeader,\n      schemaFetchError: statusCode === 404\n        ? `UNKNOWN_EVENT_NAME: Event definition '${prev.normalizedEvent.eventName}' was not found in HubSpot (HTTP 404).`\n        : `SCHEMA_FETCH_ERROR: HubSpot event definition lookup returned HTTP ${statusCode || 'unknown'}.`\n    }\n  }\n];"
+      },
+      "id": "parse-hubspot-schema-response",
+      "name": "Parse HubSpot Schema Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-retryable-error",
+              "leftValue": "={{ $json.retryable }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-retryable-schema-error",
+      "name": "Check Retryable Rate/Server Error",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1520,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "amount": 2,
+        "unit": "seconds"
+      },
+      "id": "wait-backoff-retry",
+      "name": "Backoff Wait Before Retry",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        620
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate event schema, property data types, required fields, and timestamp drift\nconst item = $input.first().json;\nconst cfg = item.config;\nconst evt = item.normalizedEvent;\nconst schema = item.schemaDefinition;\nconst violations = [];\nconst warnings = [];\nconst coercedProperties = {};\n\nif (Array.isArray(item.structuralErrors) && item.structuralErrors.length > 0) {\n  for (const err of item.structuralErrors) {\n    violations.push({ code: 'STRUCTURAL_ERROR', field: 'envelope', message: err });\n  }\n}\n\nif (!item.schemaFound || !schema) {\n  violations.push({\n    code: 'UNKNOWN_EVENT_NAME',\n    field: 'eventName',\n    message: item.schemaFetchError || `Event '${evt.eventName}' is not registered in the target schema registry.`\n  });\n}\n\n// Validate timestamp drift\nlet parsedTimestampMs = null;\nlet timestampDriftSeconds = null;\nlet timestampStatus = 'MISSING';\n\nif (evt.rawOccurredAt === null || evt.rawOccurredAt === undefined || evt.rawOccurredAt === '') {\n  timestampStatus = 'MISSING';\n  warnings.push({\n    code: 'MISSING_OCCURRED_AT',\n    field: 'occurredAt',\n    message: 'No occurredAt/timestamp provided; ingestion time will be used if forwarded.'\n  });\n} else {\n  if (typeof evt.rawOccurredAt === 'number') {\n    parsedTimestampMs = evt.rawOccurredAt < 1e12 ? evt.rawOccurredAt * 1000 : evt.rawOccurredAt;\n  } else if (typeof evt.rawOccurredAt === 'string') {\n    const numericVal = Number(evt.rawOccurredAt);\n    if (!Number.isNaN(numericVal) && evt.rawOccurredAt.trim() !== '') {\n      parsedTimestampMs = numericVal < 1e12 ? numericVal * 1000 : numericVal;\n    } else {\n      parsedTimestampMs = Date.parse(evt.rawOccurredAt);\n    }\n  }\n\n  if (parsedTimestampMs === null || Number.isNaN(parsedTimestampMs)) {\n    timestampStatus = 'INVALID_FORMAT';\n    violations.push({\n      code: 'INVALID_TIMESTAMP_FORMAT',\n      field: 'occurredAt',\n      message: `Unable to parse occurredAt value '${String(evt.rawOccurredAt)}' as ISO-8601 or epoch timestamp.`\n    });\n  } else {\n    const nowMs = Date.now();\n    const diffSeconds = Math.round((parsedTimestampMs - nowMs) / 1000);\n    timestampDriftSeconds = diffSeconds;\n\n    if (diffSeconds > cfg.maxFutureDriftSeconds) {\n      timestampStatus = 'FUTURE_DRIFT_EXCEEDED';\n      violations.push({\n        code: 'TIMESTAMP_FUTURE_DRIFT',\n        field: 'occurredAt',\n        message: `Event timestamp is ${diffSeconds}s in the future (exceeds max_future_drift_seconds=${cfg.maxFutureDriftSeconds}s).`\n      });\n    } else if (Math.abs(diffSeconds) > cfg.maxPastDriftSeconds && diffSeconds < 0) {\n      timestampStatus = 'PAST_DRIFT_EXCEEDED';\n      violations.push({\n        code: 'TIMESTAMP_PAST_DRIFT',\n        field: 'occurredAt',\n        message: `Event timestamp is ${Math.abs(diffSeconds)}s in the past (exceeds max_past_drift_seconds=${cfg.maxPastDriftSeconds}s).`\n      });\n    } else {\n      timestampStatus = 'WITHIN_TOLERANCE';\n    }\n  }\n}\n\n// Validate properties against schema if schema is present\nif (schema && schema.properties && typeof schema.properties === 'object') {\n  const allowedProps = schema.properties;\n  const requiredProps = Array.isArray(schema.requiredProperties) ? schema.requiredProperties : [];\n\n  for (const reqKey of requiredProps) {\n    if (!(reqKey in evt.properties) || evt.properties[reqKey] === null || evt.properties[reqKey] === undefined || evt.properties[reqKey] === '') {\n      violations.push({\n        code: 'MISSING_REQUIRED_PROPERTY',\n        field: reqKey,\n        message: `Required property '${reqKey}' is missing or empty for event '${evt.eventName}'.`\n      });\n    }\n  }\n\n  for (const [propKey, propVal] of Object.entries(evt.properties)) {\n    if (!(propKey in allowedProps)) {\n      const entry = {\n        code: 'UNKNOWN_EVENT_PROPERTY',\n        field: propKey,\n        message: `Property '${propKey}' is not registered on event definition '${evt.eventName}'.`\n      };\n      if (cfg.failOnUnknownProperty) {\n        violations.push(entry);\n      } else {\n        warnings.push(entry);\n      }\n      continue;\n    }\n\n    const expectedType = allowedProps[propKey].type;\n    let actualType = 'null';\n    if (propVal === null || propVal === undefined) {\n      actualType = 'null';\n    } else if (Array.isArray(propVal)) {\n      actualType = 'array';\n    } else if (typeof propVal === 'boolean') {\n      actualType = 'boolean';\n    } else if (typeof propVal === 'number') {\n      actualType = Number.isFinite(propVal) ? 'number' : 'nan';\n    } else if (typeof propVal === 'string') {\n      actualType = 'string';\n    } else if (typeof propVal === 'object') {\n      actualType = 'object';\n    }\n\n    let typeMatches = false;\n    if (expectedType === 'string') {\n      typeMatches = actualType === 'string';\n    } else if (expectedType === 'boolean') {\n      typeMatches = actualType === 'boolean';\n    } else if (expectedType === 'number') {\n      typeMatches = actualType === 'number';\n    } else if (expectedType === 'datetime') {\n      if (actualType === 'number') {\n        typeMatches = true;\n      } else if (actualType === 'string' && !Number.isNaN(Date.parse(propVal))) {\n        typeMatches = true;\n      }\n    }\n\n    if (!typeMatches) {\n      violations.push({\n        code: 'PROPERTY_TYPE_MISMATCH',\n        field: propKey,\n        message: `Property '${propKey}' expected type '${expectedType}' but received '${actualType}' (value=${JSON.stringify(propVal)}).`\n      });\n    } else {\n      coercedProperties[propKey] = propVal;\n    }\n  }\n}\n\nconst isValid = violations.length === 0;\n\nreturn [\n  {\n    json: {\n      ...item,\n      validationResult: {\n        isValid,\n        status: isValid ? 'VALID' : 'VALIDATION_FAILED',\n        violationCount: violations.length,\n        warningCount: warnings.length,\n        violations,\n        warnings,\n        timestampCheck: {\n          status: timestampStatus,\n          driftSeconds: timestampDriftSeconds,\n          parsedIso: parsedTimestampMs && !Number.isNaN(parsedTimestampMs) ? new Date(parsedTimestampMs).toISOString() : null\n        },\n        validatedProperties: coercedProperties\n      }\n    }\n  }\n];"
+      },
+      "id": "validate-event-schema-code",
+      "name": "Validate Schema & Timestamp Drift",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-event-is-valid",
+              "leftValue": "={{ $json.validationResult.isValid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-validation-passed",
+      "name": "Route Valid vs Invalid Event",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2020,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-can-live-forward",
+              "leftValue": "={{ !$json.config.sandboxMode && !$json.config.dryRun && $json.config.allowLiveForward }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-live-forward-permitted",
+      "name": "Check Live Forward Safety Gate",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2280,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Simulated ingestion receipt when SANDBOX_MODE=true, DRY_RUN=true, or ALLOW_LIVE_FORWARD=false\nconst item = $input.first().json;\nconst evt = item.normalizedEvent;\nconst val = item.validationResult;\n\nreturn [\n  {\n    json: {\n      traceId: item.traceId,\n      timestamp: new Date().toISOString(),\n      outcome: 'VALIDATED_DRY_RUN_ONLY',\n      liveForwardExecuted: false,\n      safetyGateState: {\n        sandboxMode: item.config.sandboxMode,\n        dryRun: item.config.dryRun,\n        allowLiveForward: item.config.allowLiveForward\n      },\n      eventName: evt.eventName,\n      schemaSource: item.schemaSource,\n      timestampCheck: val.timestampCheck,\n      warnings: val.warnings,\n      plannedHubSpotPayload: {\n        eventName: evt.eventName,\n        occurredAt: val.timestampCheck.parsedIso || new Date().toISOString(),\n        properties: val.validatedProperties,\n        identifier: evt.identifier\n      }\n    }\n  }\n];"
+      },
+      "id": "simulated-forward-receipt",
+      "name": "Build Dry-Run Validation Receipt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2540,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.config.hubspotIngestEndpoint }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubSpotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ eventName: $json.normalizedEvent.eventName, occurredAt: $json.validationResult.timestampCheck.parsedIso || new Date().toISOString(), properties: $json.validationResult.validatedProperties, email: $json.normalizedEvent.identifier.email || undefined, utk: $json.normalizedEvent.identifier.utk || undefined, objectId: $json.normalizedEvent.identifier.objectId || undefined }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 10000
+        }
+      },
+      "id": "forward-valid-event-hubspot",
+      "name": "Forward Event to HubSpot Ingest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2540,
+        40
+      ],
+      "credentials": {
+        "hubSpotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "## 3. Gated Ingestion, Quarantine & Audit Output\nValid events are forwarded to HubSpot only when `SANDBOX_MODE=false`, `DRY_RUN=false`, and `ALLOW_LIVE_FORWARD=true`. Invalid payloads are quarantined with actionable violation codes and never silently dropped.",
+        "height": 260,
+        "width": 560,
+        "color": 6
+      },
+      "id": "sticky-quarantine-audit",
+      "name": "Sticky: Gated Forward & Quarantine",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2240,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build structured quarantine record for rejected payloads so issues are visible rather than silently dropped\nconst item = $input.first().json;\nconst evt = item.normalizedEvent;\nconst val = item.validationResult;\n\nreturn [\n  {\n    json: {\n      traceId: item.traceId,\n      quarantinedAt: new Date().toISOString(),\n      outcome: 'QUARANTINED_SCHEMA_VIOLATION',\n      liveForwardExecuted: false,\n      eventName: evt.eventName || '(missing)',\n      schemaSource: item.schemaSource || 'NONE',\n      violationCount: val.violationCount,\n      violations: val.violations,\n      warnings: val.warnings,\n      timestampCheck: val.timestampCheck,\n      identifierSummary: {\n        hasEmail: Boolean(evt.identifier.email),\n        hasUtk: Boolean(evt.identifier.utk),\n        hasObjectId: Boolean(evt.identifier.objectId)\n      },\n      propertyKeysReceived: Object.keys(evt.properties)\n    }\n  }\n];"
+      },
+      "id": "quarantine-invalid-event",
+      "name": "Quarantine Invalid Event Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2280,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Final response builder for Webhook Event Ingress\nconst item = $input.first().json;\n\nreturn [\n  {\n    json: {\n      ok: item.outcome !== 'QUARANTINED_SCHEMA_VIOLATION',\n      ...item\n    }\n  }\n];"
+      },
+      "id": "finalize-audit-response",
+      "name": "Format Audit & Webhook Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2820,
+        240
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook Event Ingress": {
+      "main": [
+        [
+          {
+            "node": "Normalize Payload & Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Payload & Config": {
+      "main": [
+        [
+          {
+            "node": "Check Structural Envelope",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Structural Envelope": {
+      "main": [
+        [
+          {
+            "node": "Validate Schema & Timestamp Drift",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Load Sandbox Schema Registry",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Fetch HubSpot Event Definition",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Sandbox Schema Registry": {
+      "main": [
+        [
+          {
+            "node": "Validate Schema & Timestamp Drift",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch HubSpot Event Definition": {
+      "main": [
+        [
+          {
+            "node": "Parse HubSpot Schema Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse HubSpot Schema Response": {
+      "main": [
+        [
+          {
+            "node": "Check Retryable Rate/Server Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Retryable Rate/Server Error": {
+      "main": [
+        [
+          {
+            "node": "Backoff Wait Before Retry",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Validate Schema & Timestamp Drift",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Backoff Wait Before Retry": {
+      "main": [
+        [
+          {
+            "node": "Fetch HubSpot Event Definition",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Schema & Timestamp Drift": {
+      "main": [
+        [
+          {
+            "node": "Route Valid vs Invalid Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Valid vs Invalid Event": {
+      "main": [
+        [
+          {
+            "node": "Check Live Forward Safety Gate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Quarantine Invalid Event Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Live Forward Safety Gate": {
+      "main": [
+        [
+          {
+            "node": "Forward Event to HubSpot Ingest",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Dry-Run Validation Receipt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Forward Event to HubSpot Ingest": {
+      "main": [
+        [
+          {
+            "node": "Format Audit & Webhook Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Dry-Run Validation Receipt": {
+      "main": [
+        [
+          {
+            "node": "Format Audit & Webhook Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Quarantine Invalid Event Payload": {
+      "main": [
+        [
+          {
+            "node": "Format Audit & Webhook Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "1.0.0",
+  "meta": {
+    "instanceId": "YOUR_N8N_INSTANCE_ID"
+  },
+  "id": "n8n-hubspot-custom-behavioral-event-schema-validator",
+  "tags": [
+    {
+      "name": "hubspot"
+    },
+    {
+      "name": "n8n"
+    },
+    {
+      "name": "schema-validation"
+    },
+    {
+      "name": "revops-governance"
+    }
+  ]
+}

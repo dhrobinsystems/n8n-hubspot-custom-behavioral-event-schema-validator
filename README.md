@@ -112,6 +112,8 @@ Behavioral event ingestion pipelines frequently break in quiet ways: a frontend 
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 The workflow in `workflow.json` is organized across six functional stages:
 
 1. **Triggers (`Webhook Event Ingress`)**
